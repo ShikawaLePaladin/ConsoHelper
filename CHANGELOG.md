@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.6.1
+
+- **Fixed: icons frozen during a fight.** "Pause updates in combat" was on by default, so a consumable used in combat only showed up once the fight was over. It is now off by default, and turned off once on existing characters (tick it again in the settings if you want it).
+- Timers now show the real time left given by the game instead of an estimate started when the buff was first seen. They stay right after a reload, a relog, a zone change or a renewed consumable.
+- The saved combat state is no longer trusted at login: a logout or reload during a fight could leave the tracker paused or hidden.
+- Bag and aura events are grouped and handled once per frame, which is lighter in raid.
+- "Hide frame in combat" together with "Hover to show": the frame now comes back after the fight.
+- Short buffs (3 minutes or less) no longer raise the "expiring" alert as soon as they are used.
+- **Fixed: weapon picked up on the cursor.** When an oil or a stone could not be used (casting, busy...), the click on the weapon slot picked the weapon up instead. The enchant is now only put on the weapon when the item really waits for a target; otherwise a message asks to try again.
+- **Fixed: memory leak.** Each letter typed in the Select search, each saved selection and each move of the icon size slider created a whole new set of icons that the game never frees. Icons, titles and shopping list rows are now made once and reused.
+- The Select window no longer jumps back to the top every second while icons are still loading.
+- The minimap button now follows the cursor when dragged (it went to the opposite side). Saved positions do not move. New `/conso minimap` command to hide or show it.
+- Lighter: buff names are only read again when your buffs change (and every 10 s), the timers in between. Items the server never answers for are asked every 15 s instead of every second.
+
 ## 1.6.0
 
 - Synced the tracked consumables with the guild's official list on octofan.vercel.app/conso (Supabase `conso_prices`, 46 entries). **15 new entries**: Arcane Elixir, Elixir of the Sages, Magic Resistance Potion, Lung Juice Cocktail, Gizzard Gum, Oil of Immolation, Mighty Troll's Blood Potion, Heavy Runecloth Bandage, Scroll of Protection IV, Scroll of Strength IV, Scroll of Agility III, Smoked Sagefish, Superior Mana Potion, Major Mana Potion, Major Healing Potion. All item IDs verified against pfQuest's local database (calibrated on four items already tracked) and the OctoWoW item DB (octowow.st/db). Durations match this server, not vanilla (e.g. 1-hour protection potions). Entries whose aura name is translated on the FR server carry a `buffName` with the French aura name (Parchemin de..., Potion de..., Élixir Arcane/des Sages) so detection survives the FR transition; texture matching (locale-independent) stays first.

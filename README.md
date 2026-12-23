@@ -34,6 +34,7 @@ Conso Helper watches your active buffs and consumables, tells you at a glance wh
 | `/conso shop` | Open the shopping list |
 | `/conso reset` | Reset all settings and selections to default |
 | `/conso order` | Arrange mode: drag the icons to reorder them, click Done to finish (`/conso order reset` restores the default order) |
+| `/conso minimap` | Hide or show the minimap button |
 | `/conso debug` | Print currently active buff names/textures and the detection status of every tracked item, for diagnosing detection issues |
 
 The minimap button gives the same access: left-click opens selection, right-click opens settings.

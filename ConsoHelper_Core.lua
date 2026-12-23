@@ -4,7 +4,7 @@
 ConsoHelper = {}
 local CH = ConsoHelper
 
-local ADDON_VERSION = "1.5.0"
+local ADDON_VERSION = "1.6.1"
 
 -- ============================================================================
 -- SETTINGS
@@ -15,7 +15,7 @@ local function InitDefaults()
   local S = ConsoHelper_Settings
   S.version = ADDON_VERSION
   if not S.enabledBuffs then S.enabledBuffs = {} end
-  if not S.buffTracker then S.buffTracker = {} end
+  S.buffTracker = nil   -- old estimated timers: the real time left is now read from the game
   if not S.settings then S.settings = {} end
 
   local defaults = {
@@ -24,7 +24,7 @@ local function InitDefaults()
     iconsPerRow = 10,
     iconSize = 26,
     iconSpacing = 4,
-    pauseInCombat = true,
+    pauseInCombat = false,
     hideFrameInCombat = false,
     showTooltips = true,
     hoverToShow = false,
@@ -43,6 +43,14 @@ local function InitDefaults()
   for k, v in pairs(defaults) do
     if S.settings[k] == nil then S.settings[k] = v end
   end
+  -- 1.6.1: "Pause updates in combat" used to be on by default and froze the icons until the end
+  -- of the fight. Turned off once for existing characters; it can be ticked again in the settings.
+  if not S.settings.pauseFix then
+    S.settings.pauseFix = true
+    S.settings.pauseInCombat = false
+  end
+  -- never trust the saved combat state (logout or /reload during a fight left it stuck on)
+  S.settings.inCombat = UnitAffectingCombat("player") and true or false
 end
 
 -- ============================================================================
@@ -132,15 +140,26 @@ function CH.ResolveIcon(entry)
   return FALLBACK_ICON
 end
 
+-- an item the server never answers for is asked again every second for 15 s, then every 15 s
+local pendingTries = {}
+local retryTick = 0
+
 local function RetryPendingIcons()
   local resolvedAny = false
+  retryTick = retryTick + 1
   for itemID in pairs(CH.pendingIcons) do
-    local _, _, _, _, _, _, _, _, texture = GetItemInfo(itemID)
+    pendingTries[itemID] = (pendingTries[itemID] or 0) + 1
+  end
+  for itemID in pairs(CH.pendingIcons) do
+    local _, _, _, _, _, _, _, _, texture
+    if pendingTries[itemID] <= 15 or math.mod(retryTick, 15) == 0 then
+      _, _, _, _, _, _, _, _, texture = GetItemInfo(itemID)
+    end
     if texture then
       CH.iconCache[itemID] = texture
       CH.pendingIcons[itemID] = nil
       resolvedAny = true
-    else
+    elseif pendingTries[itemID] <= 15 or math.mod(retryTick, 15) == 0 then
       primeTip:SetHyperlink("item:" .. itemID)
     end
   end
@@ -228,7 +247,6 @@ function CH.ApplyEnchant(entry)
 
   local invSlot = (entry.slot == "mainhand") and 16 or 17
   local slotLabel = (entry.slot == "mainhand") and "MAIN HAND" or "OFF HAND"
-  local slotButton = (entry.slot == "mainhand") and CharacterMainHandSlot or CharacterSecondaryHandSlot
 
   if not GetInventoryItemTexture("player", invSlot) then
     DEFAULT_CHAT_FRAME:AddMessage("|cffFF6B6BNo weapon equipped in " .. slotLabel .. " slot.|r")
@@ -237,11 +255,14 @@ function CH.ApplyEnchant(entry)
 
   UseContainerItem(bag, slot)
 
-  if slotButton then
-    slotButton:Click()
-  else
-    EquipCursorItem(invSlot)
+  -- the oil / stone now waits for a target. If it did not (casting, busy, cooldown...), clicking the
+  -- weapon slot would PICK UP the weapon instead: never do that.
+  if not (SpellIsTargeting and SpellIsTargeting()) then
+    DEFAULT_CHAT_FRAME:AddMessage("|cffFF6B6BConso Helper:|r could not use " .. entry.name .. " right now (casting or busy?). Try again.")
+    return false
   end
+  PickupInventoryItem(invSlot)   -- same as clicking the weapon slot while the item waits for a target
+  if SpellIsTargeting() then SpellStopTargeting() end
 
   DEFAULT_CHAT_FRAME:AddMessage("|cff00FF00" .. entry.name .. " applied to your " .. slotLabel .. " weapon.|r")
   return true
@@ -269,14 +290,15 @@ function CH.GetWeaponEnchantRemaining(slot)
 end
 
 -- ============================================================================
--- BUFF/AURA TRACKING (timestamp based, persisted across reload for consumables)
+-- BUFF/AURA TRACKING (names, icons and real time left, read from the game)
 -- ============================================================================
 
 -- Texture path casing returned by UnitBuff doesn't always match GetItemInfo's casing
 -- for the same file, so everything is compared lower-cased.
--- Buff NAMES are also collected via a hidden scanning tooltip (SetUnitBuff), because
+-- Buff NAMES are also collected via a hidden scanning tooltip (SetPlayerBuff), because
 -- for several consumables the aura texture differs per server while the aura name is
 -- stable (e.g. Cerebral Cortex Compound -> "Infallible Mind").
+-- Both tables: lower-cased key -> seconds left (0 = no time limit).
 local activeAuraTextures = {}
 local activeAuraNames = {}
 
@@ -288,43 +310,70 @@ local function Trim(s)
   return string.gsub(s, "^%s*(.-)%s*$", "%1")
 end
 
-CH.lastAuraScan = {}
+CH.lastAuraScan = {}   -- { index, texture, name, untilCancelled, left } in buff order
 
-local function RefreshActiveAuras()
+local function RebuildAuraTables()
   activeAuraTextures = {}
   activeAuraNames = {}
-  CH.lastAuraScan = {}
-
-  for i = 1, 32 do
-    local texture = UnitBuff("player", i)
-    if not texture then break end
-    activeAuraTextures[string.lower(texture)] = true
-
-    scanTip:ClearLines()
-    scanTip:SetUnitBuff("player", i)
-    local nameLine = ConsoHelperScanTooltipTextLeft1
-    local name = nameLine and Trim(nameLine:GetText())
-    if name and name ~= "" then
-      activeAuraNames[string.lower(name)] = true
+  for _, aura in ipairs(CH.lastAuraScan) do
+    local key = string.lower(aura.texture)
+    activeAuraTextures[key] = math.max(activeAuraTextures[key] or 0, aura.left)
+    if aura.name and aura.name ~= "" then
+      activeAuraNames[string.lower(aura.name)] = aura.left
     end
-
-    table.insert(CH.lastAuraScan, { texture = texture, name = name })
   end
 end
 
-local function AuraTextureMatches(entry, resolvedIcon)
-  -- nameOnly: the icon of this buff is shared with other consumables (Dreamtonic / Spirit of Zanza) -> trust the aura NAME only
-  if entry.nameOnly then
-    if activeAuraNames[string.lower(entry.name)] then return true end
-    if entry.buffName and activeAuraNames[string.lower(entry.buffName)] then return true end
-    return false
+-- full read: textures, names (hidden tooltip) and time left of every buff
+local function FullAuraScan()
+  CH.lastAuraScan = {}
+  for i = 0, 31 do
+    local index, untilCancelled = GetPlayerBuff(i, "HELPFUL")
+    if not index or index < 0 then break end
+    local texture = GetPlayerBuffTexture(index)
+    if texture then
+      local left = (untilCancelled ~= 1 and GetPlayerBuffTimeLeft(index)) or 0
+      scanTip:ClearLines()
+      scanTip:SetPlayerBuff(index)
+      local nameLine = ConsoHelperScanTooltipTextLeft1
+      local name = nameLine and Trim(nameLine:GetText())
+      table.insert(CH.lastAuraScan, { index = index, texture = texture, name = name, untilCancelled = untilCancelled, left = left })
+    end
   end
-  if activeAuraTextures[string.lower(resolvedIcon)] then return true end
-  if entry.buffIcon and activeAuraTextures[string.lower(entry.buffIcon)] then return true end
-  if entry.raidbuffIcon and activeAuraTextures[string.lower(entry.raidbuffIcon)] then return true end
-  if activeAuraNames[string.lower(entry.name)] then return true end
-  if entry.buffName and activeAuraNames[string.lower(entry.buffName)] then return true end
-  return false
+  RebuildAuraTables()
+end
+
+-- light read (every tick): only the time left, as long as the buffs are the same as at the last full read.
+-- The names only change when the buffs change, so the tooltip is not read 32 times a second any more.
+local function RefreshAuraTimes()
+  local n = table.getn(CH.lastAuraScan)
+  for i = 1, n do
+    local aura = CH.lastAuraScan[i]
+    local index = GetPlayerBuff(i - 1, "HELPFUL")
+    if index ~= aura.index or GetPlayerBuffTexture(index) ~= aura.texture then
+      return FullAuraScan()
+    end
+    aura.left = (aura.untilCancelled ~= 1 and GetPlayerBuffTimeLeft(index)) or 0
+  end
+  local extra = GetPlayerBuff(n, "HELPFUL")
+  if n < 32 and extra and extra >= 0 then return FullAuraScan() end
+  RebuildAuraTables()
+end
+
+local function RefreshActiveAuras(full)
+  if full then FullAuraScan() else RefreshAuraTimes() end
+end
+
+-- Seconds left on the aura of this entry (0 = no time limit), or nil when it is not active.
+local function FindAura(entry, resolvedIcon)
+  local left = activeAuraNames[string.lower(entry.name)]
+  if not left and entry.buffName then left = activeAuraNames[string.lower(entry.buffName)] end
+  -- nameOnly: the icon of this buff is shared with other consumables (Dreamtonic / Spirit of Zanza) -> trust the aura NAME only
+  if left or entry.nameOnly then return left end
+  left = activeAuraTextures[string.lower(resolvedIcon)]
+  if not left and entry.buffIcon then left = activeAuraTextures[string.lower(entry.buffIcon)] end
+  if not left and entry.raidbuffIcon then left = activeAuraTextures[string.lower(entry.raidbuffIcon)] end
+  return left
 end
 
 -- Returns: isActive (bool), remainingSeconds (number or nil)
@@ -334,29 +383,11 @@ function CH.GetBuffState(entry)
     return active, active and CH.GetWeaponEnchantRemaining(entry.slot) or nil
   end
 
-  local resolvedIcon = CH.ResolveIcon(entry)
-  local key = CH.UniqueKey(entry)
-  local tracker = ConsoHelper_Settings.buffTracker
-
-  if AuraTextureMatches(entry, resolvedIcon) then
-    if entry.duration and entry.duration > 0 then
-      if not tracker[key] then
-        tracker[key] = { start = GetTime(), duration = entry.duration }
-      end
-      local remaining = tracker[key].duration - (GetTime() - tracker[key].start)
-      if remaining <= 0 then
-        tracker[key] = nil
-        return true, nil
-      end
-      return true, remaining
-    end
-    return true, nil
-  end
-
-  -- Not currently showing as an aura (class buffs without a duration entry never show a timer;
-  -- items rely purely on the live aura scan so a manually-removed buff clears immediately).
-  if tracker[key] then tracker[key] = nil end
-  return false, nil
+  local left = FindAura(entry, CH.ResolveIcon(entry))
+  if not left then return false, nil end
+  -- class buffs (no duration in the database) never show a timer
+  if entry.duration and entry.duration > 0 and left > 0 then return true, left end
+  return true, nil
 end
 
 -- ============================================================================
@@ -366,6 +397,8 @@ end
 local tickerFrame = CreateFrame("Frame")
 local elapsedAccum = 0
 local pendingIconAccum = 0
+local bagsDirty, aurasDirty = false, false   -- set by the events, handled once on the next frame
+local fullScanAt = 0
 
 tickerFrame:SetScript("OnUpdate", function()
   elapsedAccum = elapsedAccum + arg1
@@ -377,10 +410,14 @@ tickerFrame:SetScript("OnUpdate", function()
   end
 
   local interval = ConsoHelper_Settings and ConsoHelper_Settings.settings.updateInterval or 1
-  if elapsedAccum >= interval then
+  if elapsedAccum >= interval or bagsDirty or aurasDirty then
     elapsedAccum = 0
-    RefreshActiveAuras()
-    CH.ScanBags(false)
+    if bagsDirty then CH.ScanBags(true) end
+    local now = GetTime()
+    local full = aurasDirty or now - fullScanAt >= 10   -- full read when the buffs changed, and every 10 s to be safe
+    if full then fullScanAt = now end
+    bagsDirty, aurasDirty = false, false
+    RefreshActiveAuras(full)
     if ConsoHelper_UI and ConsoHelper_UI.UpdateStatus then
       ConsoHelper_UI.UpdateStatus()
     end
@@ -394,31 +431,12 @@ end)
 local eventFrame = CreateFrame("Frame")
 eventFrame:RegisterEvent("BAG_UPDATE")
 eventFrame:RegisterEvent("UNIT_AURA")
+eventFrame:RegisterEvent("PLAYER_AURAS_CHANGED")
 eventFrame:SetScript("OnEvent", function()
-  if not ConsoHelper_Settings or not ConsoHelper_Settings.buffTracker then return end
-
   if event == "BAG_UPDATE" then
-    local before = CH.bagCache
-    CH.ScanBags(true)
-    -- A dropping stack count means the item was just consumed - even if the buff was
-    -- already active, this is a fresh application, so drop the old timer and let
-    -- GetBuffState start a new one from the current aura scan.
-    for _, e in ipairs(ConsoHelper_Data.buffs) do
-      if e.itemID and e.duration and e.duration > 0 then
-        local oldCount = before[e.itemID] or 0
-        local newCount = CH.bagCache[e.itemID] or 0
-        if newCount < oldCount then
-          ConsoHelper_Settings.buffTracker[CH.UniqueKey(e)] = nil
-        end
-      end
-    end
-  elseif event == "UNIT_AURA" and arg1 == "player" then
-    RefreshActiveAuras()
-  else
-    return
-  end
-  if ConsoHelper_UI and ConsoHelper_UI.UpdateStatus then
-    ConsoHelper_UI.UpdateStatus()
+    bagsDirty = true
+  elseif event == "PLAYER_AURAS_CHANGED" or arg1 == "player" then
+    aurasDirty = true
   end
 end)
 
@@ -432,6 +450,7 @@ combatFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 combatFrame:RegisterEvent("RAID_ROSTER_UPDATE")
 combatFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 combatFrame:SetScript("OnEvent", function()
+  if not ConsoHelper_Settings or not ConsoHelper_Settings.settings then return end
   if event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED" then
     ConsoHelper_Settings.settings.inCombat = (event == "PLAYER_REGEN_DISABLED")
   else
@@ -440,6 +459,7 @@ combatFrame:SetScript("OnEvent", function()
   if ConsoHelper_UI and ConsoHelper_UI.UpdateFrameVisibility then
     ConsoHelper_UI.UpdateFrameVisibility()
   end
+  aurasDirty = true   -- refresh on the next frame (end of a paused or hidden fight, zone change)
 end)
 
 -- ============================================================================
@@ -452,7 +472,7 @@ local function PrintDebug()
     DEFAULT_CHAT_FRAME:AddMessage("  (none)")
   end
   for i, aura in ipairs(CH.lastAuraScan) do
-    DEFAULT_CHAT_FRAME:AddMessage("  " .. i .. ". |cffFFFF00" .. (aura.name or "?") .. "|r - " .. tostring(aura.texture))
+    DEFAULT_CHAT_FRAME:AddMessage("  " .. i .. ". |cffFFFF00" .. (aura.name or "?") .. "|r (" .. math.floor(aura.left or 0) .. "s) - " .. tostring(aura.texture))
   end
 
   DEFAULT_CHAT_FRAME:AddMessage("|cff00CCFFTracked consumables/enchants:|r")
@@ -483,6 +503,8 @@ SlashCmdList["CONSOHELPER"] = function(msg)
     ConsoHelper_UI.ToggleArrange()
   elseif msg == "order reset" or msg == "arrange reset" then
     ConsoHelper_UI.ResetOrder()
+  elseif msg == "minimap" then
+    ConsoHelper_UI.ToggleMinimapButton()
   else
     ConsoHelper_UI.ToggleSelection()
   end
@@ -498,7 +520,7 @@ initFrame:SetScript("OnEvent", function()
   InitDefaults()
   CH.RebuildEnabledSet()
   CH.ScanBags(true)
-  RefreshActiveAuras()
+  RefreshActiveAuras(true)
   ConsoHelper_Settings.settings.inRaid = GetNumRaidMembers() > 0
   if ConsoHelper_UI and ConsoHelper_UI.OnReady then
     ConsoHelper_UI.OnReady()

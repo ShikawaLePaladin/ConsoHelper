@@ -119,18 +119,20 @@ local function LayoutStatusFrame()
   end
 end
 
-local function CreateStatusIcon(entry)
-  local btn = CreateGridIcon(statusFrame, ConsoHelper_Settings.settings.iconSize)
-  btn.entry = entry
-  MakeIconTexture(btn, CH.ResolveIcon(entry))
+-- WoW never frees a frame: icons are kept in a pool and reused instead of being created again
+-- (every selection save or icon size change used to leave a whole set of dead icons behind)
+local iconPool = {}
+
+local function CreateStatusButton()
+  local size = ConsoHelper_Settings.settings.iconSize
+  local btn = CreateGridIcon(statusFrame, size)
+  MakeIconTexture(btn, nil)
 
   btn.glow = btn:CreateTexture(nil, "OVERLAY")
   btn.glow:SetTexture("Interface\\Buttons\\ButtonHilight-Square")
   btn.glow:SetBlendMode("ADD")
   btn.glow:SetVertexColor(1, 0.2, 0.15, 1)
   btn.glow:SetPoint("CENTER", btn, "CENTER", 0, 0)
-  btn.glow:SetWidth(ConsoHelper_Settings.settings.iconSize + 10)
-  btn.glow:SetHeight(ConsoHelper_Settings.settings.iconSize + 10)
   btn.glow:Hide()
 
   btn.timerText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -140,17 +142,14 @@ local function CreateStatusIcon(entry)
   btn.countText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   btn.countText:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -1, 1)
 
-  if entry.kind == "enchant" then
-    btn.slotText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    btn.slotText:SetPoint("TOPLEFT", btn, "TOPLEFT", 1, -1)
-    btn.slotText:SetText(entry.slot == "mainhand" and "MH" or "OH")
-  end
+  btn.slotText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  btn.slotText:SetPoint("TOPLEFT", btn, "TOPLEFT", 1, -1)
 
   btn:SetScript("OnEnter", function()
+    UI.OnHoverEnter()
     if not ConsoHelper_Settings.settings.showTooltips then return end
     GameTooltip:SetOwner(btn, "ANCHOR_TOP")
     BuildEntryTooltip(btn.entry)
-    UI.OnHoverEnter()
   end)
   btn:SetScript("OnLeave", function()
     GameTooltip:Hide()
@@ -174,15 +173,49 @@ local function CreateStatusIcon(entry)
   btn.arrangeMark:SetTexture("Interface\\Buttons\\WHITE8X8")
   btn.arrangeMark:SetVertexColor(0.3, 0.8, 1, 0.22)
   btn.arrangeMark:SetAllPoints(btn)
-  if arranging then btn.arrangeMark:Show() else btn.arrangeMark:Hide() end
+  return btn
+end
 
+local function CreateStatusIcon(entry)
+  local n = table.getn(iconPool)
+  local btn
+  if n > 0 then
+    btn = iconPool[n]
+    table.remove(iconPool, n)
+  else
+    btn = CreateStatusButton()
+  end
+  local size = ConsoHelper_Settings.settings.iconSize
+  btn.entry = entry
+  btn.warnedTier = nil
+  btn.dragging = false
+  btn:SetScript("OnUpdate", nil)
+  btn:SetFrameLevel(statusFrame:GetFrameLevel() + 1)
+  btn:SetWidth(size)
+  btn:SetHeight(size)
+  btn.glow:SetWidth(size + 10)
+  btn.glow:SetHeight(size + 10)
+  btn.glow:Hide()
+  MakeIconTexture(btn, CH.ResolveIcon(entry))
+  btn.icon:SetVertexColor(1, 1, 1, 1)
+  btn.timerText:SetText("")
+  btn.countText:SetText("")
+  if entry.kind == "enchant" then
+    btn.slotText:SetText(entry.slot == "mainhand" and "MH" or "OH")
+    btn.slotText:Show()
+  else
+    btn.slotText:Hide()
+  end
+  if arranging then btn.arrangeMark:Show() else btn.arrangeMark:Hide() end
   return btn
 end
 
 local function RebuildStatusFrame()
   for _, btn in ipairs(statusIcons) do
     btn:Hide()
-    btn:SetParent(nil)
+    btn:ClearAllPoints()
+    btn:SetScript("OnUpdate", nil)
+    table.insert(iconPool, btn)
   end
   statusIcons = {}
 
@@ -200,8 +233,11 @@ function UI.RefreshIcons()
   for _, btn in ipairs(statusIcons) do
     MakeIconTexture(btn, CH.ResolveIcon(btn.entry))
   end
-  if selectionFrame and selectionFrame:IsShown() then
-    UI.RefreshSelectionGrid()
+  if selectionFrame and selectionFrame.btns then
+    -- only the pictures change: no rebuild, so the list no longer jumps back to the top every second
+    for _, btn in pairs(selectionFrame.btns) do
+      MakeIconTexture(btn, CH.ResolveIcon(btn.entry))
+    end
   end
 end
 
@@ -214,6 +250,8 @@ function UI.UpdateStatus()
     local active, remaining = CH.GetBuffState(btn.entry)
     local tex = btn.icon
     local warningSeconds = (S.warningMinutes or 5) * 60
+    -- short buffs (e.g. 3 min potions) must not warn as soon as they are used
+    if btn.entry.duration then warningSeconds = math.min(warningSeconds, btn.entry.duration / 2) end
     local critical = active and remaining and remaining <= EXPIRING_SOON_SECONDS
     local warning = active and remaining and remaining <= warningSeconds and not critical
 
@@ -283,8 +321,8 @@ function UI.UpdateFrameVisibility()
   local shouldHide = (S.hideFrameInCombat and S.inCombat) or (S.raidOnly and not S.inRaid)
   if shouldHide then
     statusFrame:Hide()
-  elseif not S.hoverToShow then
-    statusFrame:Show()
+  else
+    statusFrame:Show()   -- "hover to show" only plays on the alpha: the frame itself must come back
   end
 end
 
@@ -563,8 +601,8 @@ local function CreateSelectionIcon(parent, entry)
   check:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", 3, -3)
   btn.check = check
 
-  local key = CH.UniqueKey(entry)
-  if tempEnabled[key] == true then check:Show(); glow:Show() else check:Hide(); glow:Hide() end
+  check:Hide()
+  glow:Hide()
 
   btn:SetScript("OnClick", function()
     local k = CH.UniqueKey(btn.entry)
@@ -586,7 +624,15 @@ local function CreateSelectionIcon(parent, entry)
   return btn
 end
 
+-- one icon per consumable and one title per category, made once; a search only hides / places them
 local function BuildSelectionContent(content, filterText)
+  local f = selectionFrame
+  f.btns = f.btns or {}
+  f.headers = f.headers or {}
+  for _, b in pairs(f.btns) do b:Hide() end
+  for _, h in pairs(f.headers) do h:Hide() end
+  if f.noMatch then f.noMatch:Hide() end
+
   local yOffset = 0
   local currentCat = nil
   local colIndex = 0
@@ -608,16 +654,29 @@ local function BuildSelectionContent(content, filterText)
       anyMatch = true
       if headerPending then
         if yOffset > 0 then yOffset = yOffset + 6 end
-        local header = content:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        local header = f.headers[currentCat]
+        if not header then
+          header = content:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+          header:SetTextColor(0.6, 0.85, 1, 1)
+          header:SetText(ConsoHelper_Data.categoryLabels[currentCat] or currentCat)
+          f.headers[currentCat] = header
+        end
+        header:ClearAllPoints()
         header:SetPoint("TOPLEFT", content, "TOPLEFT", 4, -yOffset)
-        header:SetTextColor(0.6, 0.85, 1, 1)
-        header:SetText(ConsoHelper_Data.categoryLabels[currentCat] or currentCat)
+        header:Show()
         yOffset = yOffset + 16
         headerPending = false
       end
 
-      local btn = CreateSelectionIcon(content, entry)
+      local btn = f.btns[entry]
+      if not btn then
+        btn = CreateSelectionIcon(content, entry)
+        f.btns[entry] = btn
+      end
+      if tempEnabled[CH.UniqueKey(entry)] == true then btn.check:Show(); btn.glow:Show() else btn.check:Hide(); btn.glow:Hide() end
+      btn:ClearAllPoints()
       btn:SetPoint("TOPLEFT", content, "TOPLEFT", 4 + colIndex * SELECT_STEP, -yOffset)
+      btn:Show()
 
       colIndex = colIndex + 1
       if colIndex >= SELECT_COLUMNS then
@@ -630,10 +689,13 @@ local function BuildSelectionContent(content, filterText)
   if colIndex > 0 then yOffset = yOffset + SELECT_STEP end
 
   if filter and not anyMatch then
-    local label = content:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    label:SetPoint("TOPLEFT", content, "TOPLEFT", 4, -4)
-    label:SetTextColor(0.8, 0.8, 0.8, 1)
-    label:SetText("No consumable matches \"" .. filterText .. "\"")
+    if not f.noMatch then
+      f.noMatch = content:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+      f.noMatch:SetPoint("TOPLEFT", content, "TOPLEFT", 4, -4)
+      f.noMatch:SetTextColor(0.8, 0.8, 0.8, 1)
+    end
+    f.noMatch:SetText("No consumable matches \"" .. filterText .. "\"")
+    f.noMatch:Show()
     yOffset = 26
   end
 
@@ -752,13 +814,6 @@ end
 
 function UI.RefreshSelectionGrid()
   if not selectionFrame then return end
-
-  local kids = { selectionFrame.content:GetChildren() }
-  for _, kid in ipairs(kids) do kid:Hide(); kid:SetParent(nil) end
-  local regions = { selectionFrame.content:GetRegions() }
-  for _, region in ipairs(regions) do
-    if region.GetObjectType and region:GetObjectType() == "FontString" then region:Hide() end
-  end
 
   local filterText = selectionFrame.searchBox and selectionFrame.searchBox:GetText() or ""
   local totalHeight = BuildSelectionContent(selectionFrame.content, filterText)
@@ -911,7 +966,7 @@ local function CreateSettingsFrame()
 
   _, ny = AddCheckRow(settingsFrame, "Hide frame in combat", rightX, rightY,
     function() return S.hideFrameInCombat end,
-    function(v) S.hideFrameInCombat = v end)
+    function(v) S.hideFrameInCombat = v; UI.UpdateFrameVisibility() end)
   rightY = ny
 
   _, ny = AddCheckRow(settingsFrame, "Show tooltips", rightX, rightY,
@@ -1064,9 +1119,31 @@ end
 
 local shoppingFrame
 
+local shopRows = {}
+
+local function ShopRow(content, n)
+  local row = shopRows[n]
+  if row then return row end
+  row = CreateFrame("Frame", nil, content)
+  row:SetWidth(320)
+  row:SetHeight(22)
+  row.icon = row:CreateTexture(nil, "ARTWORK")
+  row.icon:SetWidth(18)
+  row.icon:SetHeight(18)
+  row.icon:SetPoint("LEFT", row, "LEFT", 0, 0)
+  row.icon:SetTexCoord(ICON_BORDER_INSET, 1 - ICON_BORDER_INSET, ICON_BORDER_INSET, 1 - ICON_BORDER_INSET)
+  row.label = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  row.label:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
+  shopRows[n] = row
+  return row
+end
+
 local function BuildShoppingRows(content)
   local yOffset = 0
   local anyMissing = false
+  local used = 0
+  for _, row in ipairs(shopRows) do row:Hide() end
+  if shoppingFrame.allGood then shoppingFrame.allGood:Hide() end
 
   for _, entry in ipairs(ConsoHelper_Data.buffs) do
     if not entry.header and entry.kind ~= "spell" and CH.IsEnabled(entry) then
@@ -1074,21 +1151,13 @@ local function BuildShoppingRows(content)
       local threshold = ConsoHelper_Settings.settings.shoppingThreshold
       if count < threshold then
         anyMissing = true
-        local row = CreateFrame("Frame", nil, content)
-        row:SetWidth(320)
-        row:SetHeight(22)
+        used = used + 1
+        local row = ShopRow(content, used)
+        row:ClearAllPoints()
         row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -yOffset)
-
-        local icon = row:CreateTexture(nil, "ARTWORK")
-        icon:SetWidth(18)
-        icon:SetHeight(18)
-        icon:SetPoint("LEFT", row, "LEFT", 0, 0)
-        icon:SetTexture(CH.ResolveIcon(entry))
-        icon:SetTexCoord(ICON_BORDER_INSET, 1 - ICON_BORDER_INSET, ICON_BORDER_INSET, 1 - ICON_BORDER_INSET)
-
-        local label = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        label:SetPoint("LEFT", icon, "RIGHT", 6, 0)
-        label:SetText(entry.name .. " |cffFF8888(have " .. count .. ", need " .. (threshold - count) .. " more)|r")
+        row.icon:SetTexture(CH.ResolveIcon(entry))
+        row:Show()
+        row.label:SetText(entry.name .. " |cffFF8888(have " .. count .. ", need " .. (threshold - count) .. " more)|r")
 
         yOffset = yOffset + 24
       end
@@ -1096,10 +1165,13 @@ local function BuildShoppingRows(content)
   end
 
   if not anyMissing then
-    local label = content:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    label:SetPoint("TOPLEFT", content, "TOPLEFT", 0, 0)
-    label:SetTextColor(0.4, 1, 0.4, 1)
-    label:SetText("All tracked consumables are well stocked!")
+    if not shoppingFrame.allGood then
+      shoppingFrame.allGood = content:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+      shoppingFrame.allGood:SetPoint("TOPLEFT", content, "TOPLEFT", 0, 0)
+      shoppingFrame.allGood:SetTextColor(0.4, 1, 0.4, 1)
+      shoppingFrame.allGood:SetText("All tracked consumables are well stocked!")
+    end
+    shoppingFrame.allGood:Show()
     yOffset = 24
   end
 
@@ -1174,11 +1246,6 @@ function UI.ToggleShoppingList()
   end
 
   CH.ScanBags(true)
-  local kids = { shoppingFrame.content:GetChildren() }
-  for _, kid in ipairs(kids) do kid:Hide(); kid:SetParent(nil) end
-  local regions = { shoppingFrame.content:GetRegions() }
-  for _, r in ipairs(regions) do r:Hide() end
-
   local h = BuildShoppingRows(shoppingFrame.content)
   shoppingFrame.content:SetHeight(math.max(h, 1))
   local visible = shoppingFrame:GetHeight() - 50
@@ -1227,7 +1294,9 @@ local function CreateMinimapButton()
       local scale = Minimap:GetEffectiveScale()
       mx, my = mx / scale, my / scale
       local cx, cy = Minimap:GetCenter()
-      local angle = math.deg(math.atan2(my - cy, mx - cx))
+      -- the button is drawn at (-cos, sin): the angle is mirrored the same way so it follows the cursor
+      -- (it used to go to the opposite side). Saved positions are unchanged.
+      local angle = math.deg(math.atan2(my - cy, cx - mx))
       ConsoHelper_Settings.settings.minimapAngle = angle
       UpdatePosition()
     end
@@ -1249,7 +1318,17 @@ local function CreateMinimapButton()
   btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   UpdatePosition()
+  if ConsoHelper_Settings.settings.minimapHidden then btn:Hide() end
   return btn
+end
+
+function UI.ToggleMinimapButton()
+  local S = ConsoHelper_Settings.settings
+  S.minimapHidden = not S.minimapHidden
+  if ConsoHelperMinimapButton then
+    if S.minimapHidden then ConsoHelperMinimapButton:Hide() else ConsoHelperMinimapButton:Show() end
+  end
+  DEFAULT_CHAT_FRAME:AddMessage("|cff00CCFFConso Helper:|r minimap button " .. (S.minimapHidden and "hidden (/conso minimap to show it again)." or "shown."))
 end
 
 -- ============================================================================
